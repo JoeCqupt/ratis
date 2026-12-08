@@ -131,8 +131,8 @@ class StateMachineUpdater implements Runnable {
   void start() {
     //wait for RaftServerImpl and ServerState constructors to complete
     stateMachineMetrics.get();
-    updater.start();
     notifyAppliedIndex(appliedIndex.get());
+    updater.start();
   }
 
   private void stop() {
@@ -282,10 +282,10 @@ class StateMachineUpdater implements Runnable {
             return null;
           });
           applyLogFutures = applyLogFutures.thenCombine(exceptionHandledFuture, (v, message) -> null);
-          f.thenAccept(m -> notifyAppliedIndex(incremented));
-        } else {
-          notifyAppliedIndex(incremented);
         }
+        // A later transaction or metadata entry can finish before an earlier transaction.
+        // Readers may use this index only after the whole prefix has been applied.
+        applyLogFutures.thenRun(() -> notifyAppliedIndex(incremented));
       } else {
         LOG.debug("{}: logEntry {} is null. There may be snapshot to load. state:{}",
             this, nextIndex, state);
