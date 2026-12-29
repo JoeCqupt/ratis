@@ -41,6 +41,7 @@ import org.apache.ratis.server.storage.RaftStorageTestUtils;
 import org.apache.ratis.statemachine.impl.SimpleStateMachine4Testing;
 import org.apache.ratis.statemachine.StateMachine;
 import org.apache.ratis.statemachine.impl.BaseStateMachine;
+import org.apache.ratis.util.AutoCloseableLock;
 import org.apache.ratis.util.CodeInjectionForTesting;
 import org.apache.ratis.util.DataBlockingQueue;
 import org.apache.ratis.util.LifeCycle;
@@ -76,6 +77,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -85,6 +87,7 @@ import static java.lang.Boolean.FALSE;
 import static java.lang.Boolean.TRUE;
 import static org.apache.ratis.server.raftlog.segmented.BufferedWriteChannel.FILE_CHANNEL_FORCE;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -634,6 +637,21 @@ public class TestSegmentedRaftLog extends BaseTest {
   }
 
   @Test
+  public void testPurgeFailureDoesNotPreventAppend() throws Exception {
+    RaftServerConfigKeys.Log.setPurgeGap(properties, 1);
+    RaftServerConfigKeys.Log.setPurgePreservationLogNum(properties, 0);
+    try (SegmentedRaftLog log = newSegmentedRaftLog()) {
+      log.open(RaftLog.INVALID_LOG_INDEX, null);
+      log.appendEntry(prepareLogEntry(1, 0, null, false)).get(5, TimeUnit.SECONDS);
+      log.appendEntry(prepareLogEntry(2, 1, null, false)).get(5, TimeUnit.SECONDS);
+      FileUtils.deleteFile(LogSegmentStartEnd.valueOf(0, 0, false).getFile(storage));
+      final CompletableFuture<Long> purge = log.purge(0);
+      assertThrows(ExecutionException.class, () -> purge.get(5, TimeUnit.SECONDS));
+      assertEquals(2L, log.appendEntry(prepareLogEntry(2, 2, null, false)).get(5, TimeUnit.SECONDS));
+    }
+  }
+
+  @Test
   public void testPurgeLogMetric() throws Exception {
     int startTerm = 0;
     int endTerm = 5;
@@ -896,6 +914,74 @@ public class TestSegmentedRaftLog extends BaseTest {
     Assertions.assertInstanceOf(TimeoutIOException.class, ex.getCause());
   }
 
+  @ParameterizedTest
+  @CsvSource({"0, false", "3, false", "0, true", "3, true"})
+  public void testSnapshotPreservesQueuedWrite(long snapshotIndex, boolean asyncFlush) throws Exception {
+    RaftServerConfigKeys.Log.setAsyncFlushEnabled(properties, asyncFlush);
+    RaftServerConfigKeys.Log.StateMachineData.setSync(properties, false);
+    RaftServerConfigKeys.Log.StateMachineData.setSyncTimeout(properties, HUNDRED_MILLIS);
+    final CountDownLatch flushing = new CountDownLatch(1);
+    final CountDownLatch secondFlush = new CountDownLatch(1);
+    final CompletableFuture<Void> release = new CompletableFuture<>();
+    final StateMachine sm = new BaseStateMachine() {
+      @Override
+      public CompletableFuture<Void> flush(long index) {
+        (index == 0 ? flushing : secondFlush).countDown();
+        return release;
+      }
+    };
+    try (SegmentedRaftLog log = SegmentedRaftLog.newBuilder()
+        .setMemberId(MEMBER_ID).setStorage(storage).setProperties(properties).setStateMachine(sm).build()) {
+      log.open(RaftLog.INVALID_LOG_INDEX, null);
+      try {
+        // Only the async worker can submit the second flush before the first completes.
+        final CompletableFuture<Long> first = log.appendEntry(prepareLogEntry(1, 0, null, false));
+        assertTrue(flushing.await(5, TimeUnit.SECONDS));
+        final CompletableFuture<Long> queued = log.appendEntry(prepareLogEntry(1, 1, null, false));
+        final CompletableFuture<Long> installed = log.onSnapshotInstalled(snapshotIndex);
+        if (asyncFlush) {
+          assertTrue(secondFlush.await(5, TimeUnit.SECONDS));
+        }
+        // The synchronous state machine timeout must not abort an async flush.
+        assertThrows(TimeoutException.class, () -> installed.get(300, TimeUnit.MILLISECONDS));
+        assertFalse(queued.isDone());
+        release.complete(null);
+        installed.get(5, TimeUnit.SECONDS);
+        assertEquals(0L, first.get(5, TimeUnit.SECONDS));
+        assertEquals(1L, queued.get(5, TimeUnit.SECONDS));
+        assertEquals(Math.max(1, snapshotIndex), log.getFlushIndex());
+      } finally {
+        release.complete(null);
+      }
+      final long next = Math.max(1, snapshotIndex) + 1;
+      assertEquals(next, log.appendEntry(prepareLogEntry(1, next, null, false)).get(5, TimeUnit.SECONDS));
+    }
+  }
+
+  @Test
+  public void testSnapshotAfterFailedWrite() throws Exception {
+    final IOException failure = new IOException("Failed to flush entry 1");
+    final StateMachine sm = new BaseStateMachine() {
+      @Override
+      public CompletableFuture<Void> flush(long index) {
+        return index == 1 ? JavaUtils.completeExceptionally(failure) : CompletableFuture.completedFuture(null);
+      }
+    };
+    try (SegmentedRaftLog log = SegmentedRaftLog.newBuilder()
+        .setMemberId(MEMBER_ID).setStorage(storage).setProperties(properties).setStateMachine(sm).build()) {
+      log.open(RaftLog.INVALID_LOG_INDEX, null);
+      log.appendEntry(prepareLogEntry(1, 0, null, false)).get(5, TimeUnit.SECONDS);
+      final CompletableFuture<Long> write = log.appendEntry(prepareLogEntry(1, 1, null, false));
+      Assertions.assertSame(failure, assertThrows(ExecutionException.class, () -> write.get(5, TimeUnit.SECONDS))
+          .getCause());
+
+      // A snapshot below the failed write must not hide the earlier I/O failure.
+      final CompletableFuture<Long> install = log.onSnapshotInstalled(0);
+      final ExecutionException ex = assertThrows(ExecutionException.class, () -> install.get(5, TimeUnit.SECONDS));
+      Assertions.assertSame(failure, ex.getCause().getCause());
+    }
+  }
+
   @Test
   public void testFirstLogEntryShouldWaitForFlush() throws Exception {
     RaftServerConfigKeys.Log.setAsyncFlushEnabled(properties, true);
@@ -940,6 +1026,212 @@ public class TestSegmentedRaftLog extends BaseTest {
         flush0.complete(null);
         flush1.complete(null);
       }
+    }
+  }
+
+  @ParameterizedTest
+  @CsvSource({"false, false, false", "false, true, false", "true, false, false", "false, false, true"})
+  public void testAsyncFlushCompletionOrder(boolean roll, boolean failFirst, boolean cancelFirst) throws Exception {
+    RaftServerConfigKeys.Log.setAsyncFlushEnabled(properties, true);
+    RaftServerConfigKeys.Log.setForceSyncNum(properties, 1);
+    RaftServerConfigKeys.Log.StateMachineData.setSync(properties, false);
+    final CompletableFuture<Void> first = new CompletableFuture<>();
+    final StateMachine sm = new BaseStateMachine() {
+      @Override
+      public CompletableFuture<Void> flush(long index) {
+        return index == 0 ? first : CompletableFuture.completedFuture(null);
+      }
+    };
+    final RaftServer.Division server = mock(RaftServer.Division.class);
+    when(server.getStateMachine()).thenReturn(sm);
+    try (SegmentedRaftLog log = SegmentedRaftLog.newBuilder().setMemberId(MEMBER_ID)
+        .setServer(server).setStorage(storage).setProperties(properties).build()) {
+      log.open(RaftLog.INVALID_LOG_INDEX, null);
+      final DefaultTimekeeperImpl sync = (DefaultTimekeeperImpl) log.getRaftLogMetrics().getSyncTimer();
+      final long initialCount = sync.getTimer().getCount();
+      final CompletableFuture<Long> f0 = log.appendEntry(prepareLogEntry(1, 0, null, false));
+      final CompletableFuture<Long> f1 = log.appendEntry(prepareLogEntry(roll ? 2 : 1, 1, null, false));
+      if (roll) {
+        // The next segment cannot start until the previous state machine flush completes.
+        assertThrows(TimeoutException.class, () -> f1.get(300, TimeUnit.MILLISECONDS));
+        assertEquals(initialCount, sync.getTimer().getCount());
+      } else {
+        // In the same segment the second flush can finish before the first.
+        JavaUtils.attempt(() -> assertEquals(initialCount + 1, sync.getTimer().getCount()),
+            50, HUNDRED_MILLIS, "wait for the second flush", LOG);
+      }
+      assertEquals(RaftLog.INVALID_LOG_INDEX, log.getFlushIndex());
+      assertFalse(f0.isDone());
+      assertFalse(f1.isDone());
+
+      if (cancelFirst) {
+        assertTrue(f0.cancel(false));
+        first.complete(null);
+        assertEquals(1L, f1.get(5, TimeUnit.SECONDS));
+        assertEquals(1L, log.getFlushIndex());
+        verify(server, never()).close();
+      } else if (failFirst) {
+        final CompletableFuture<Long> snapshot = log.onSnapshotInstalled(0);
+        first.completeExceptionally(new IOException("Failed first state machine flush"));
+        verify(server, timeout(5000)).close();
+        assertThrows(ExecutionException.class, () -> snapshot.get(5, TimeUnit.SECONDS));
+        assertThrows(ExecutionException.class, () -> f0.get(5, TimeUnit.SECONDS));
+        assertThrows(ExecutionException.class, () -> f1.get(5, TimeUnit.SECONDS));
+        assertEquals(RaftLog.INVALID_LOG_INDEX, log.getFlushIndex());
+      } else {
+        final CompletableFuture<Boolean> ordered = f1.thenApply(i -> f0.isDone());
+        first.complete(null);
+        assertTrue(ordered.get(5, TimeUnit.SECONDS));
+        assertEquals(0L, f0.get(5, TimeUnit.SECONDS));
+        assertEquals(1L, f1.get(5, TimeUnit.SECONDS));
+        assertEquals(1L, log.getFlushIndex());
+      }
+    } finally {
+      first.complete(null);
+    }
+  }
+
+  @Test
+  public void testLaterFlushFailurePreservesPublishedWrites() throws Exception {
+    RaftServerConfigKeys.Log.setAsyncFlushEnabled(properties, true);
+    RaftServerConfigKeys.Log.setForceSyncNum(properties, 1);
+    RaftServerConfigKeys.Log.StateMachineData.setSync(properties, false);
+    final CompletableFuture<Void> first = new CompletableFuture<>();
+    final CompletableFuture<Void> second = new CompletableFuture<>();
+    final CountDownLatch submitted = new CountDownLatch(1);
+    final IOException failure = new IOException("Second flush failed");
+    final StateMachine sm = new BaseStateMachine() {
+      @Override
+      public CompletableFuture<Void> flush(long index) {
+        if (index == 3) {
+          submitted.countDown();
+        }
+        return index == 0 ? first : second;
+      }
+    };
+    try (SegmentedRaftLog log = SegmentedRaftLog.newBuilder().setMemberId(MEMBER_ID)
+        .setStateMachine(sm).setStorage(storage).setProperties(properties)
+        // Fail the next flush between publishing the first index and completing its write.
+        .setSubmitUpdateCommitEvent(() -> second.completeExceptionally(failure)).build()) {
+      log.open(RaftLog.INVALID_LOG_INDEX, null);
+      final CompletableFuture<Long> flushed = log.appendEntry(prepareLogEntry(1, 0, null, false));
+      final CompletableFuture<Long> pending = log.appendEntry(prepareLogEntry(1, 1, null, false));
+      final CompletableFuture<Long> another = log.appendEntry(prepareLogEntry(1, 2, null, false));
+      final CompletableFuture<Long> last = log.appendEntry(prepareLogEntry(1, 3, null, false));
+      assertTrue(submitted.await(5, TimeUnit.SECONDS));
+      final CompletableFuture<Thread> t1 = pending.handle((i, e) -> Thread.currentThread());
+      final CompletableFuture<Thread> t2 = another.handle((i, e) -> Thread.currentThread());
+      first.complete(null);
+      assertEquals(0L, flushed.get(5, TimeUnit.SECONDS));
+      assertEquals(0L, log.getFlushIndex());
+      Assertions.assertSame(t1.get(5, TimeUnit.SECONDS), t2.get(5, TimeUnit.SECONDS));
+      for (CompletableFuture<Long> f : Arrays.asList(pending, another, last)) {
+        Assertions.assertSame(failure, assertThrows(ExecutionException.class, () -> f.get(5, TimeUnit.SECONDS))
+            .getCause());
+      }
+    }
+  }
+
+  @Test
+  public void testAsyncFlushBeforeTruncate() throws Exception {
+    RaftServerConfigKeys.Log.setAsyncFlushEnabled(properties, true);
+    RaftServerConfigKeys.Log.StateMachineData.setSync(properties, false);
+    final StateMachine sm = mock(StateMachine.class);
+    final StateMachine.DataApi data = mock(StateMachine.DataApi.class);
+    when(sm.data()).thenReturn(data);
+    final CompletableFuture<Void> previous = new CompletableFuture<>();
+    final CompletableFuture<Void> next = new CompletableFuture<>();
+    when(data.flush(0L)).thenReturn(CompletableFuture.completedFuture(null));
+    when(data.flush(1L)).thenReturn(previous).thenReturn(next);
+    try (SegmentedRaftLog log = SegmentedRaftLog.newBuilder().setMemberId(MEMBER_ID)
+        .setStateMachine(sm).setStorage(storage).setProperties(properties).build()) {
+      log.open(RaftLog.INVALID_LOG_INDEX, null);
+      log.appendEntry(prepareLogEntry(1, 0, null, false)).get(5, TimeUnit.SECONDS);
+      final CompletableFuture<Long> old = log.appendEntry(prepareLogEntry(1, 1, null, false));
+      verify(data, timeout(5000)).flush(1L);
+      final List<CompletableFuture<Long>> appended = log.append(
+          Collections.singletonList(prepareLogEntry(2, 1, null, false)));
+      assertEquals(2, appended.size());
+      assertThrows(TimeoutException.class, () -> appended.get(0).get(100, TimeUnit.MILLISECONDS));
+      assertFalse(old.isDone());
+      previous.complete(null);
+      appended.get(0).get(5, TimeUnit.SECONDS);
+      assertEquals(1L, old.get(5, TimeUnit.SECONDS));
+      assertEquals(0L, log.getFlushIndex());
+      // Reusing index 1 must not complete the replacement write with the old flush.
+      assertFalse(appended.get(1).isDone());
+      next.complete(null);
+      assertEquals(1L, appended.get(1).get(5, TimeUnit.SECONDS));
+      assertEquals(1L, log.getFlushIndex());
+    } finally {
+      previous.complete(null);
+      next.complete(null);
+    }
+  }
+
+  @Test
+  public void testCloseWithQueuedSnapshot() throws Exception {
+    RaftServerConfigKeys.Log.setAsyncFlushEnabled(properties, false);
+    final CompletableFuture<DataBlockingQueue<?>> queue = new CompletableFuture<>();
+    final CompletableFuture<Void> release = new CompletableFuture<>();
+    CodeInjectionForTesting.put(RUN_WORKER, (localId, remoteId, args) -> {
+      queue.complete((DataBlockingQueue<?>) args[0]);
+      release.join();
+      return true;
+    });
+    try (SegmentedRaftLog log = newSegmentedRaftLog()) {
+      log.open(RaftLog.INVALID_LOG_INDEX, null);
+      final DataBlockingQueue<?> tasks = queue.get(5, TimeUnit.SECONDS);
+      final CompletableFuture<Long> installed = log.onSnapshotInstalled(0);
+      final int queued = tasks.getNumElements();
+      final CompletableFuture<Void> closing =
+          CompletableFuture.runAsync(() -> Assertions.assertDoesNotThrow(log::close));
+      // Wait for close to enqueue the wake-up task before releasing the worker.
+      JavaUtils.attempt(() -> assertTrue(tasks.getNumElements() > queued),
+          20, HUNDRED_MILLIS, "wait for worker shutdown", LOG);
+      release.complete(null);
+      closing.get(5, TimeUnit.SECONDS);
+      assertTrue(installed.isCompletedExceptionally());
+    } finally {
+      release.complete(null);
+      CodeInjectionForTesting.remove(RUN_WORKER);
+    }
+  }
+
+  @Test
+  public void testCloseDuringSnapshotFlush() throws Exception {
+    RaftServerConfigKeys.Log.setAsyncFlushEnabled(properties, true);
+    RaftServerConfigKeys.Log.StateMachineData.setSync(properties, false);
+    final CompletableFuture<Void> flush = new CompletableFuture<>();
+    final AtomicInteger logFailures = new AtomicInteger();
+    final StateMachine sm = new BaseStateMachine() {
+      @Override
+      public CompletableFuture<Void> flush(long index) {
+        return flush;
+      }
+
+      @Override
+      public void notifyLogFailed(Throwable cause, LogEntryProto entry) {
+        logFailures.incrementAndGet();
+      }
+    };
+    try (SegmentedRaftLog log = SegmentedRaftLog.newBuilder().setMemberId(MEMBER_ID)
+        .setStateMachine(sm).setStorage(storage).setProperties(properties).build()) {
+      log.open(RaftLog.INVALID_LOG_INDEX, null);
+      final CompletableFuture<Long> write = log.appendEntry(prepareLogEntry(1, 0, null, false));
+      final CompletableFuture<Long> installed = log.onSnapshotInstalled(2);
+      assertThrows(TimeoutException.class, () -> installed.get(100, TimeUnit.MILLISECONDS));
+      final CompletableFuture<Void> closing;
+      // Close must wake the worker even when a producer holds the log write lock.
+      try (AutoCloseableLock ignored = log.writeLock()) {
+        closing = CompletableFuture.runAsync(() -> Assertions.assertDoesNotThrow(log::close));
+        assertThrows(ExecutionException.class, () -> installed.get(5, TimeUnit.SECONDS));
+      }
+      closing.get(5, TimeUnit.SECONDS);
+      assertEquals(0, logFailures.get());
+      assertThrows(ExecutionException.class, () -> write.get(5, TimeUnit.SECONDS));
+      flush.complete(null);
+      assertEquals(RaftLog.INVALID_LOG_INDEX, log.getFlushIndex());
     }
   }
 

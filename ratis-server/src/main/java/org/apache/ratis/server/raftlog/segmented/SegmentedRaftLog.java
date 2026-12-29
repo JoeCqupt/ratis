@@ -51,6 +51,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
@@ -101,7 +102,7 @@ public final class SegmentedRaftLog extends RaftLogBase {
 
     final void completeFuture() {
       final boolean completed = future.complete(getEndIndex());
-      Preconditions.assertTrue(completed,
+      Preconditions.assertTrue(completed || future.isCancelled(),
           () -> this + " is already " + StringUtils.completableFuture2String(future, false));
     }
 
@@ -199,6 +200,7 @@ public final class SegmentedRaftLog extends RaftLogBase {
   private final SegmentedRaftLogCache cache;
   private final AwaitToRun cacheEviction;
   private final SegmentedRaftLogWorker fileLogWorker;
+  private final AtomicBoolean closing = new AtomicBoolean();
   private final long segmentMaxSize;
   private final boolean stateMachineCachingEnabled;
   private final SegmentedRaftLogMetrics metrics;
@@ -506,7 +508,7 @@ public final class SegmentedRaftLog extends RaftLogBase {
   @Override
   public CompletableFuture<Long> onSnapshotInstalled(long lastSnapshotIndex) {
     updateSnapshotIndex(lastSnapshotIndex);
-    fileLogWorker.syncWithSnapshot(lastSnapshotIndex);
+    final Task install = fileLogWorker.installSnapshot(lastSnapshotIndex);
     // TODO purge normal/tmp/corrupt snapshot files
     // if the last index in snapshot is larger than the index of the last
     // log entry, we should delete all the log entries and their cache to avoid
@@ -526,11 +528,19 @@ public final class SegmentedRaftLog extends RaftLogBase {
         cacheEviction.signal();
       }
     }
-    return purgeImpl(lastSnapshotIndex).whenComplete((purged, e) -> updatePurgeIndex(purged));
+    final CompletableFuture<Long> purged = purgeImpl(lastSnapshotIndex)
+        .whenComplete((index, e) -> updatePurgeIndex(index));
+    return install.getFuture().thenCombine(purged, (installed, index) -> index);
   }
 
   @Override
   public void close() throws IOException {
+    // Failing outstanding writes can trigger another close from the write completion callback.
+    if (!closing.compareAndSet(false, true)) {
+      return;
+    }
+    // A producer may hold the write lock while waiting for space in the worker queue.
+    fileLogWorker.abortFlush();
     // The eviction thread may need the write lock to finish, so join it before acquiring the lock.
     cacheEviction.close();
     try(AutoCloseableLock writeLock = writeLock()) {
